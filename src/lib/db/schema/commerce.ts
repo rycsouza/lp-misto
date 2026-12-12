@@ -1,5 +1,6 @@
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -49,13 +50,36 @@ export const productWaitlist = pgTable("product_waitlist", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
+/**
+ * Galeria do produto: todas as imagens pertencem ao produto. A principal continua em
+ * `products.image_url` (carrinho, pedidos, compartilhamento); cada variante pode apontar
+ * para uma imagem da galeria (`product_variants.image_id`) ou para nenhuma.
+ */
+export const productImages = pgTable(
+  "product_images",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    productId: uuid("product_id")
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    url: text("url").notNull(),
+    position: integer("position").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("product_images_product_id_idx").on(t.productId)]
+);
+
 export const productVariants = pgTable("product_variants", {
   id: uuid("id").primaryKey().defaultRandom(),
   productId: uuid("product_id")
     .notNull()
     .references(() => products.id, { onDelete: "cascade" }),
   color: text("color"), // ex: "Branca", "Preta", "Rosa" — null = sem variante de cor
-  colorImageUrl: text("color_image_url"), // imagem específica da cor (sobrepõe product.imageUrl)
+  // LEGADO (antes da galeria, migração 0038): URL solta da cor. Lido só como reserva;
+  // escritas novas usam imageId. Desvincular limpa os dois.
+  colorImageUrl: text("color_image_url"),
+  // Imagem da galeria do produto vinculada a esta variante (null = usa a principal).
+  imageId: uuid("image_id").references(() => productImages.id, { onDelete: "set null" }),
   size: text("size").notNull(), // PP | P | M | G | GG | XGG | Único
   stock: integer("stock"), // null = ilimitado
   // Preço próprio da variante em centavos. null = usa o preço do produto.

@@ -817,4 +817,15 @@ export const TENANT_SCHEMA_STATEMENTS: string[] = [
   `ALTER TABLE "members" ADD COLUMN IF NOT EXISTS "pix_automatic_pending_authorization_id" text`,
   `ALTER TABLE "members" ADD COLUMN IF NOT EXISTS "pix_automatic_pending_plan_id" uuid REFERENCES "membership_plans"("id") ON DELETE SET NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "members_pix_automatic_pending_authorization_id_idx" ON "members" ("pix_automatic_pending_authorization_id")`,
+
+  // 0038 — galeria de imagens do produto; a variante aponta para uma imagem dela (ou nenhuma).
+  `CREATE TABLE IF NOT EXISTS "product_images" (
+    "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+    "product_id" uuid NOT NULL REFERENCES "products"("id") ON DELETE CASCADE,
+    "url" text NOT NULL,
+    "position" integer DEFAULT 0 NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS "product_images_product_id_idx" ON "product_images" ("product_id")`,
+  `ALTER TABLE "product_variants" ADD COLUMN IF NOT EXISTS "image_id" uuid REFERENCES "product_images"("id") ON DELETE SET NULL`,
 ];

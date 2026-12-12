@@ -33,7 +33,7 @@ function aspectRecommendation(aspectRatio?: string) {
   return ASPECT_RECOMMENDATION[aspectRatio] ?? { size: "", kind: "JPG ou PNG" };
 }
 
-function getImageDimensions(file: File): Promise<{ width: number; height: number }> {
+export function getImageDimensions(file: File): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new window.Image();

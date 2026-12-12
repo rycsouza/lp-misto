@@ -10,6 +10,7 @@ import {
   timelineEvents,
   sponsors,
   products,
+  productImages,
   productVariants,
   orders,
   orderItems,
@@ -21,6 +22,11 @@ import { cache } from "react";
 import { unstable_cache } from "next/cache";
 import { headers } from "next/headers";
 import type { UpsellOffer } from "./schema/upsell";
+import { listGalleryUrls } from "@/lib/shop/gallery";
+import { productListImages } from "@/lib/shop/product-images";
+
+/** Imagem da variante: a da galeria vinculada, senão a URL antiga da cor (legado). Exige o leftJoin. */
+const variantImageSql = sql<string | null>`coalesce(${productImages.url}, ${productVariants.colorImageUrl})`;
 
 // Leituras PÚBLICAS quentes (home/vitrine) são cacheadas ENTRE requests por
 // tenant, com TTL curto, para reduzir carga no banco e no runtime sob tráfego.
@@ -234,11 +240,13 @@ async function getActiveProductsUncached(db: Awaited<ReturnType<typeof getDb>>) 
     .select({
       productId: productVariants.productId,
       color: productVariants.color,
-      colorImageUrl: productVariants.colorImageUrl,
+      colorImageUrl: variantImageSql,
       priceCents: productVariants.priceCents,
     })
     .from(productVariants)
+    .leftJoin(productImages, eq(productImages.id, productVariants.imageId))
     .where(and(inArray(productVariants.productId, productIds), eq(productVariants.active, true)));
+  const galleryMap = await listGalleryUrls(db, productIds);
 
   // Preços de variante por produto (para "a partir de" na vitrine).
   const variantPricesMap = new Map<string, (number | null)[]>();
@@ -278,6 +286,7 @@ async function getActiveProductsUncached(db: Awaited<ReturnType<typeof getDb>>) 
     return {
       ...p,
       colorVariants: colorMap.get(p.id) ?? [],
+      images: galleryMap.get(p.id) ?? [],
       effectivePriceCents: base,
       onSale,
       fromPriceCents,
@@ -330,8 +339,13 @@ export const getProductBySlug = cache(async (slug: string) => {
     if (!product) return null;
 
     const rawVariants = await db
-      .select()
+      .select({
+        ...getTableColumns(productVariants),
+        // Imagem da galeria vinculada; senão a URL antiga da cor (legado).
+        colorImageUrl: variantImageSql,
+      })
       .from(productVariants)
+      .leftJoin(productImages, eq(productImages.id, productVariants.imageId))
       .where(and(eq(productVariants.productId, product.id), eq(productVariants.active, true)));
 
     // Sort by color then size (tamanhos numéricos em ordem crescente)
@@ -341,16 +355,20 @@ export const getProductBySlug = cache(async (slug: string) => {
       return compareSizes(a.size, b.size);
     });
 
-    // Unique colors in order they appear
-    const seenColors = new Set<string>();
+    // Cores na ordem em que aparecem; a imagem da cor é a da 1ª variante dela que tiver imagem.
     const colors: { color: string; colorImageUrl: string | null }[] = [];
     for (const v of variants) {
-      if (!v.color || seenColors.has(v.color)) continue;
-      seenColors.add(v.color);
-      colors.push({ color: v.color, colorImageUrl: v.colorImageUrl });
+      if (!v.color) continue;
+      const c = colors.find((x) => x.color === v.color);
+      if (!c) colors.push({ color: v.color, colorImageUrl: v.colorImageUrl });
+      else if (!c.colorImageUrl && v.colorImageUrl) c.colorImageUrl = v.colorImageUrl;
     }
 
-    return { ...product, variants, colors };
+    // Galeria: principal primeiro, depois as outras (e imagens antigas de variante, sem repetir).
+    const gallery = (await listGalleryUrls(db, [product.id])).get(product.id) ?? [];
+    const images = productListImages(product.imageUrl, [...gallery, ...variants.map((v) => v.colorImageUrl)]);
+
+    return { ...product, variants, colors, images };
   });
 });
 
@@ -480,8 +498,9 @@ async function getOrdersWhere(condition: ReturnType<typeof sql>) {
       : Promise.resolve([]),
     variantIds.length > 0
       ? db
-          .select({ id: productVariants.id, colorImageUrl: productVariants.colorImageUrl })
+          .select({ id: productVariants.id, colorImageUrl: variantImageSql })
           .from(productVariants)
+          .leftJoin(productImages, eq(productImages.id, productVariants.imageId))
           .where(inArray(productVariants.id, variantIds))
       : Promise.resolve([]),
   ]);

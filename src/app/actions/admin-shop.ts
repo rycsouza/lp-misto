@@ -3,7 +3,7 @@
 import { revalidatePath, revalidateTag } from "next/cache";
 import { currentTenantSlug } from "@/lib/db/queries";
 import { getDb } from "@/lib/db/client";
-import { products, productVariants } from "@/lib/db/schema";
+import { productImages, products, productVariants } from "@/lib/db/schema";
 import {
   eq,
   desc,
@@ -14,8 +14,35 @@ import {
   count,
   inArray,
 } from "drizzle-orm";
+import { z } from "zod";
 import { logAudit } from "@/lib/audit";
 import { checkModuleAccess, requireModuleFor } from "@/lib/admin/auth-guard";
+import { INVALID_IMAGE_URL_ERROR, safeProductImageUrl } from "@/lib/shop/image-url";
+import {
+  MAX_IMAGES_PER_PRODUCT,
+  deleteProductImage as deleteGalleryImage,
+  ensureProductImage,
+  imageBelongsToProduct,
+  linkVariantImage,
+  listGalleryUrls,
+  listProductImages,
+  moveImage,
+  setPrincipalImage,
+  type GalleryImage,
+} from "@/lib/shop/gallery";
+
+const idSchema = z.string().uuid();
+
+/** URL da imagem da variante: a da galeria vinculada, senão a antiga da cor (legado). */
+const variantImageSql = sql<string | null>`coalesce(${productImages.url}, ${productVariants.colorImageUrl})`;
+
+/** Valida a URL de imagem opcional: undefined = não mexe, null/"" = limpa, inválida = erro. */
+function parseOptionalImageUrl(value: string | null | undefined): { ok: true; url: string | null | undefined } | { ok: false } {
+  if (value === undefined) return { ok: true, url: undefined };
+  if (value === null || value.trim() === "") return { ok: true, url: null };
+  const url = safeProductImageUrl(value);
+  return url ? { ok: true, url } : { ok: false };
+}
 
 /**
  * Depois de qualquer escrita em produto/variação: atualiza o painel e limpa o cache público
@@ -55,6 +82,8 @@ export interface ProductRow {
   heightCm: number | null;
   lengthCm: number | null;
   colorVariants: ColorVariant[];
+  /** URLs da galeria do produto, em ordem (listagem do painel). */
+  galleryUrls?: string[];
 }
 
 export interface ProductInput {
@@ -81,17 +110,25 @@ export interface VariantRow {
   id: string;
   productId: string;
   color: string | null;
+  /** URL da imagem da variante (galeria vinculada ou, legado, a URL antiga da cor). */
   colorImageUrl: string | null;
+  /** Imagem da galeria vinculada (null = sem vínculo, usa a principal). */
+  imageId: string | null;
   size: string;
   stock: number | null;
   priceCents: number | null;
   active: boolean;
 }
 
+export type ProductImageRow = GalleryImage;
+
 export interface VariantInput {
   productId: string;
   color?: string | null;
+  /** LEGADO (agente de IA): URL solta — entra na galeria e é vinculada. Prefira imageId. */
   colorImageUrl?: string | null;
+  /** Imagem da galeria do mesmo produto (null = sem imagem). */
+  imageId?: string | null;
   size: string;
   stock?: number | null;
   priceCents?: number | null;
@@ -171,11 +208,14 @@ export async function getAdminProducts(params: {
           .select({
             productId: productVariants.productId,
             color: productVariants.color,
-            colorImageUrl: productVariants.colorImageUrl,
+            colorImageUrl: variantImageSql,
           })
           .from(productVariants)
+          .leftJoin(productImages, eq(productImages.id, productVariants.imageId))
           .where(and(inArray(productVariants.productId, productIds), eq(productVariants.active, true)))
       : [];
+
+  const galleryMap = await listGalleryUrls(db, productIds);
 
   const colorMap = new Map<string, ColorVariant[]>();
   const seen = new Set<string>();
@@ -209,6 +249,7 @@ export async function getAdminProducts(params: {
       heightCm: r.heightCm ?? null,
       lengthCm: r.lengthCm ?? null,
       colorVariants: colorMap.get(r.id) ?? [],
+      galleryUrls: galleryMap.get(r.id) ?? [],
     })),
     total: Number(totalRow.total),
   };
@@ -216,8 +257,9 @@ export async function getAdminProducts(params: {
 
 export async function getAdminProductById(
   id: string
-): Promise<(ProductRow & { variants: VariantRow[] }) | null> {
+): Promise<(ProductRow & { variants: VariantRow[]; images: ProductImageRow[] }) | null> {
   await requireModuleFor("loja");
+  if (!idSchema.safeParse(id).success) return null;
   const db = await getDb();
   const productRows = await db
     .select()
@@ -230,10 +272,22 @@ export async function getAdminProductById(
   const product = productRows[0];
 
   const variants = await db
-    .select()
+    .select({
+      id: productVariants.id,
+      productId: productVariants.productId,
+      color: productVariants.color,
+      imageUrl: variantImageSql,
+      imageId: productVariants.imageId,
+      size: productVariants.size,
+      stock: productVariants.stock,
+      priceCents: productVariants.priceCents,
+      active: productVariants.active,
+    })
     .from(productVariants)
+    .leftJoin(productImages, eq(productImages.id, productVariants.imageId))
     .where(eq(productVariants.productId, id))
     .orderBy(desc(productVariants.createdAt));
+  const images = await listProductImages(db, id);
 
   return {
     id: product.id,
@@ -255,11 +309,13 @@ export async function getAdminProductById(
     heightCm: product.heightCm ?? null,
     lengthCm: product.lengthCm ?? null,
     colorVariants: [],
+    images,
     variants: variants.map((v) => ({
       id: v.id,
       productId: v.productId,
       color: v.color ?? null,
-      colorImageUrl: v.colorImageUrl ?? null,
+      colorImageUrl: v.imageUrl ?? null,
+      imageId: v.imageId ?? null,
       size: v.size,
       stock: v.stock ?? null,
       priceCents: v.priceCents ?? null,
@@ -273,6 +329,8 @@ export async function createProduct(
 ): Promise<{ success: boolean; id?: string; error?: string }> {
   const access = await checkModuleAccess("loja");
   if ("error" in access) return { success: false, error: access.error };
+  const image = parseOptionalImageUrl(data.imageUrl);
+  if (!image.ok) return { success: false, error: INVALID_IMAGE_URL_ERROR };
   const db = await getDb();
   try {
     const [product] = await db
@@ -284,7 +342,7 @@ export async function createProduct(
         priceCents: data.priceCents,
         salePriceCents: data.salePriceCents ?? null,
         saleEndsAt: data.saleEndsAt ?? null,
-        imageUrl: data.imageUrl ?? null,
+        imageUrl: image.url ?? null,
         active: data.active,
         comingSoon: data.comingSoon ?? false,
         limitedStock: data.limitedStock ?? false,
@@ -296,6 +354,8 @@ export async function createProduct(
         lengthCm: data.lengthCm ?? null,
       })
       .returning({ id: products.id });
+    // A imagem principal também é a 1ª da galeria.
+    if (image.url) await ensureProductImage(db, product.id, image.url);
 
     await logAudit("create_product", "product", product.id, { name: data.name, slug: data.slug });
     await revalidateShop();
@@ -312,6 +372,9 @@ export async function updateProduct(
 ): Promise<{ success: boolean; error?: string }> {
   const access = await checkModuleAccess("loja");
   if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(id).success) return { success: false, error: "Produto inválido." };
+  const image = parseOptionalImageUrl(data.imageUrl);
+  if (!image.ok) return { success: false, error: INVALID_IMAGE_URL_ERROR };
   const db = await getDb();
   try {
     const updateData: Partial<typeof products.$inferInsert> = {};
@@ -321,7 +384,7 @@ export async function updateProduct(
     if (data.priceCents !== undefined) updateData.priceCents = data.priceCents;
     if (data.salePriceCents !== undefined) updateData.salePriceCents = data.salePriceCents ?? null;
     if (data.saleEndsAt !== undefined) updateData.saleEndsAt = data.saleEndsAt ?? null;
-    if (data.imageUrl !== undefined) updateData.imageUrl = data.imageUrl ?? null;
+    if (image.url !== undefined) updateData.imageUrl = image.url;
     if (data.active !== undefined) updateData.active = data.active;
     if (data.comingSoon !== undefined) updateData.comingSoon = data.comingSoon;
     if (data.limitedStock !== undefined) updateData.limitedStock = data.limitedStock;
@@ -334,6 +397,8 @@ export async function updateProduct(
 
     if (Object.keys(updateData).length === 0) return { success: false, error: "Nenhum campo para atualizar." };
     await db.update(products).set(updateData).where(eq(products.id, id));
+    // Nova principal (ex.: agente de IA) também entra na galeria.
+    if (image.url) await ensureProductImage(db, id, image.url);
 
     await logAudit("update_product", "product", id, data.name ? { name: data.name } : null);
     await revalidateShop();
@@ -393,19 +458,45 @@ export async function getProductStockTotals(
 
 // ─── VARIANTS ───────────────────────────────────────────────────────────────
 
+/**
+ * Imagem da variante a gravar: `imageId` da galeria (precisa ser do mesmo produto) ou, legado,
+ * `colorImageUrl` solta (entra na galeria). undefined = não mexe; null = sem imagem; false = inválida.
+ */
+async function resolveVariantImageId(
+  db: Awaited<ReturnType<typeof getDb>>,
+  productId: string,
+  data: { imageId?: string | null; colorImageUrl?: string | null }
+): Promise<string | null | undefined | false> {
+  if (data.imageId !== undefined) {
+    if (data.imageId === null) return null;
+    if (!idSchema.safeParse(data.imageId).success) return false;
+    return (await imageBelongsToProduct(db, data.imageId, productId)) ? data.imageId : false;
+  }
+  if (data.colorImageUrl !== undefined) {
+    const parsed = parseOptionalImageUrl(data.colorImageUrl);
+    if (!parsed.ok) return false;
+    if (!parsed.url) return null;
+    return (await ensureProductImage(db, productId, parsed.url)) ?? false;
+  }
+  return undefined;
+}
+
 export async function createVariant(
   data: VariantInput
 ): Promise<{ success: boolean; id?: string; error?: string }> {
   const access = await checkModuleAccess("loja");
   if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(data.productId).success) return { success: false, error: "Produto inválido." };
   const db = await getDb();
   try {
+    const imageId = await resolveVariantImageId(db, data.productId, data);
+    if (imageId === false) return { success: false, error: "Imagem inválida para este produto." };
     const [variant] = await db
       .insert(productVariants)
       .values({
         productId: data.productId,
         color: data.color ?? null,
-        colorImageUrl: data.colorImageUrl ?? null,
+        imageId: imageId ?? null,
         size: data.size,
         stock: data.stock ?? null,
         priceCents: data.priceCents ?? null,
@@ -460,12 +551,24 @@ export async function duplicateProduct(
       })
       .returning({ id: products.id });
 
+    // Galeria copiada; os vínculos das variantes apontam para as cópias.
+    const imageIdMap = new Map<string, string>();
+    for (const img of original.images) {
+      const [copy] = await db
+        .insert(productImages)
+        .values({ productId: newProduct.id, url: img.url, position: img.position })
+        .returning({ id: productImages.id });
+      imageIdMap.set(img.id, copy.id);
+    }
+
     if (original.variants.length > 0) {
       await db.insert(productVariants).values(
         original.variants.map((v) => ({
           productId: newProduct.id,
           color: v.color,
-          colorImageUrl: v.colorImageUrl,
+          imageId: v.imageId ? imageIdMap.get(v.imageId) ?? null : null,
+          // Legado sem vínculo: mantém a URL antiga (ela já é a imagem efetiva).
+          colorImageUrl: v.imageId ? null : v.colorImageUrl,
           size: v.size,
           stock: v.stock,
           priceCents: v.priceCents,
@@ -489,12 +592,23 @@ export async function updateVariant(
 ): Promise<{ success: boolean; error?: string }> {
   const access = await checkModuleAccess("loja");
   if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(id).success) return { success: false, error: "Variante inválida." };
   const db = await getDb();
   try {
     const updateData: Partial<typeof productVariants.$inferInsert> = {};
     if (data.color !== undefined) updateData.color = data.color ?? null;
-    if (data.colorImageUrl !== undefined)
-      updateData.colorImageUrl = data.colorImageUrl ?? null;
+    if (data.imageId !== undefined || data.colorImageUrl !== undefined) {
+      const [current] = await db
+        .select({ productId: productVariants.productId })
+        .from(productVariants)
+        .where(eq(productVariants.id, id))
+        .limit(1);
+      if (!current) return { success: false, error: "Variante não encontrada." };
+      const imageId = await resolveVariantImageId(db, current.productId, data);
+      if (imageId === false) return { success: false, error: "Imagem inválida para este produto." };
+      updateData.imageId = imageId ?? null;
+      updateData.colorImageUrl = null;
+    }
     if (data.size !== undefined) updateData.size = data.size;
     if (data.stock !== undefined) updateData.stock = data.stock ?? null;
     if (data.priceCents !== undefined) updateData.priceCents = data.priceCents ?? null;
@@ -536,6 +650,139 @@ export async function toggleVariantActive(
     .set({ active })
     .where(eq(productVariants.id, id));
   await revalidateShop();
+}
+
+// ─── GALERIA DE IMAGENS ──────────────────────────────────────────────────────
+
+const addImagesSchema = z.object({
+  productId: idSchema,
+  urls: z.array(z.string()).min(1).max(10),
+});
+
+/** Adiciona imagens à galeria do produto (upload ou URL colada). Repetidas são ignoradas. */
+export async function addProductImages(
+  productId: string,
+  urls: string[]
+): Promise<{ success: boolean; error?: string }> {
+  const access = await checkModuleAccess("loja");
+  if ("error" in access) return { success: false, error: access.error };
+  const parsed = addImagesSchema.safeParse({ productId, urls });
+  if (!parsed.success) return { success: false, error: "Dados inválidos." };
+  const clean = parsed.data.urls.map(safeProductImageUrl);
+  if (clean.some((u) => !u)) return { success: false, error: INVALID_IMAGE_URL_ERROR };
+
+  const db = await getDb();
+  try {
+    const existing = await listProductImages(db, parsed.data.productId);
+    const fresh = [...new Set(clean as string[])].filter((u) => !existing.some((e) => e.url === u));
+    if (existing.length + fresh.length > MAX_IMAGES_PER_PRODUCT) {
+      return { success: false, error: `Limite de ${MAX_IMAGES_PER_PRODUCT} imagens por produto.` };
+    }
+    for (const url of fresh) {
+      const id = await ensureProductImage(db, parsed.data.productId, url);
+      if (!id) return { success: false, error: "Produto não encontrado." };
+    }
+    await logAudit("add_product_images", "product", parsed.data.productId, { count: fresh.length });
+    await revalidateShop();
+    revalidatePath(`/admin/loja/${parsed.data.productId}`);
+    return { success: true };
+  } catch (err) {
+    console.error("addProductImages error:", err instanceof Error ? err.name : "erro");
+    return { success: false, error: "Erro ao adicionar imagem." };
+  }
+}
+
+/** Exclui a imagem da galeria. As variantes vinculadas a ela passam a usar a principal. */
+export async function removeProductImage(imageId: string): Promise<{ success: boolean; error?: string; unlinked?: number }> {
+  const access = await checkModuleAccess("loja");
+  if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(imageId).success) return { success: false, error: "Imagem inválida." };
+  const db = await getDb();
+  try {
+    const result = await deleteGalleryImage(db, imageId);
+    if (!result) return { success: false, error: "Imagem não encontrada." };
+    await logAudit("delete_product_image", "product", result.productId, { imageId, unlinked: result.unlinked });
+    await revalidateShop();
+    revalidatePath(`/admin/loja/${result.productId}`);
+    return { success: true, unlinked: result.unlinked };
+  } catch (err) {
+    console.error("removeProductImage error:", err instanceof Error ? err.name : "erro");
+    return { success: false, error: "Erro ao excluir imagem." };
+  }
+}
+
+/** Torna a imagem a principal do produto (capa da loja, carrinho e pedidos). */
+export async function setProductPrincipalImage(imageId: string): Promise<{ success: boolean; error?: string }> {
+  const access = await checkModuleAccess("loja");
+  if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(imageId).success) return { success: false, error: "Imagem inválida." };
+  const db = await getDb();
+  try {
+    const result = await setPrincipalImage(db, imageId);
+    if (!result) return { success: false, error: "Imagem não encontrada." };
+    await logAudit("set_product_principal_image", "product", result.productId, { imageId });
+    await revalidateShop();
+    revalidatePath(`/admin/loja/${result.productId}`);
+    return { success: true };
+  } catch (err) {
+    console.error("setProductPrincipalImage error:", err instanceof Error ? err.name : "erro");
+    return { success: false, error: "Erro ao definir a imagem principal." };
+  }
+}
+
+/** Reordena a galeria: move a imagem uma posição. */
+export async function moveProductImage(
+  imageId: string,
+  direction: "left" | "right"
+): Promise<{ success: boolean; error?: string }> {
+  const access = await checkModuleAccess("loja");
+  if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(imageId).success || (direction !== "left" && direction !== "right")) {
+    return { success: false, error: "Dados inválidos." };
+  }
+  const db = await getDb();
+  try {
+    const result = await moveImage(db, imageId, direction);
+    if (!result) return { success: false, error: "Imagem não encontrada." };
+    await revalidateShop();
+    revalidatePath(`/admin/loja/${result.productId}`);
+    return { success: true };
+  } catch (err) {
+    console.error("moveProductImage error:", err instanceof Error ? err.name : "erro");
+    return { success: false, error: "Erro ao reordenar." };
+  }
+}
+
+/**
+ * Vincula a variante a uma imagem da galeria (ou desvincula com null). Com `sameColor`, vale
+ * para todas as variantes da mesma cor. A imagem precisa ser do mesmo produto.
+ */
+export async function setVariantImage(
+  variantId: string,
+  imageId: string | null,
+  sameColor = false
+): Promise<{ success: boolean; error?: string; updated?: number }> {
+  const access = await checkModuleAccess("loja");
+  if ("error" in access) return { success: false, error: access.error };
+  if (!idSchema.safeParse(variantId).success || (imageId !== null && !idSchema.safeParse(imageId).success)) {
+    return { success: false, error: "Dados inválidos." };
+  }
+  const db = await getDb();
+  try {
+    const result = await linkVariantImage(db, variantId, imageId, sameColor === true);
+    if (!result.ok) return { success: false, error: result.error };
+    await logAudit(imageId ? "link_variant_image" : "unlink_variant_image", "product", result.productId, {
+      variantId,
+      imageId,
+      updated: result.updated,
+    });
+    await revalidateShop();
+    revalidatePath(`/admin/loja/${result.productId}`);
+    return { success: true, updated: result.updated };
+  } catch (err) {
+    console.error("setVariantImage error:", err instanceof Error ? err.name : "erro");
+    return { success: false, error: "Erro ao vincular imagem." };
+  }
 }
 
 // ─── BULK ACTIONS ────────────────────────────────────────────────────────────

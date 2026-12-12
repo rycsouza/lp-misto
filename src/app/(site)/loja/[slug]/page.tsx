@@ -65,6 +65,7 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
           }}
           variants={product.variants}
           colors={product.colors}
+          images={product.images}
         />
 
         {/* Outros produtos */}
@@ -86,6 +87,7 @@ export default async function ProductPage({ params }: { params: Promise<{ slug: 
                   onSale={p.onSale}
                   variantCount={p.variantCount}
                   colorVariants={p.colorVariants}
+                  images={p.images}
                 />
               ))}
             </div>

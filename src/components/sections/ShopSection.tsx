@@ -60,6 +60,7 @@ async function ShopSectionContent({ label }: SectionLabelProps) {
                     hasMultiplePrices={product.hasMultiplePrices}
                     variantCount={product.variantCount}
                     colorVariants={product.colorVariants}
+                    images={product.images}
                     comingSoon={product.comingSoon}
                     lowStock={product.limitedStock}
                   />

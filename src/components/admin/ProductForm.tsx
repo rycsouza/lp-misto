@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ImageUpload } from "./ImageUpload";
 import { VariantPriceEditor } from "./VariantPriceEditor";
+import { ProductGallery } from "./ProductGallery";
+import { VariantImagePicker } from "./VariantImagePicker";
 import {
   createProduct,
   updateProduct,
@@ -13,13 +15,13 @@ import {
   toggleVariantActive,
   // updateVariant é usado dentro de VariantPriceEditor
 } from "@/app/actions/admin-shop";
-import type { ProductRow, VariantRow } from "@/app/actions/admin-shop";
+import type { ProductImageRow, ProductRow, VariantRow } from "@/app/actions/admin-shop";
 import { ADULT_SIZES, CHILD_SIZES } from "@/lib/shop/sizes";
 
 type FormState = { success: boolean; id?: string; error?: string } | undefined;
 
 interface ProductFormProps {
-  product?: ProductRow & { variants?: VariantRow[] };
+  product?: ProductRow & { variants?: VariantRow[]; images?: ProductImageRow[] };
 }
 
 function toSlug(name: string): string {
@@ -95,6 +97,7 @@ export function ProductForm({ product }: ProductFormProps) {
     const priceStr = formData.get("priceCents") as string;
     const stockStr = formData.get("stock") as string;
     const saleEndsAtStr = formData.get("saleEndsAt") as string;
+    // A imagem principal é gerida pela galeria (não vai neste formulário).
     return updateProduct(product!.id!, {
       name: formData.get("name") as string,
       slug: formData.get("slug") as string,
@@ -102,7 +105,6 @@ export function ProductForm({ product }: ProductFormProps) {
       priceCents: Math.round(parseFloat(priceStr.replace(",", ".")) * 100),
       salePriceCents: parseSalePrice(formData.get("salePriceCents") as string),
       saleEndsAt: saleEndsAtStr ? new Date(saleEndsAtStr) : null,
-      imageUrl: (formData.get("imageUrl") as string) || null,
       active: formData.get("active") === "on",
       comingSoon: formData.get("comingSoon") === "on",
       limitedStock: formData.get("limitedStock") === "on",
@@ -142,7 +144,7 @@ export function ProductForm({ product }: ProductFormProps) {
     const result = await createVariant({
       productId: product.id,
       color: (fd.get("vcolor") as string) || null,
-      colorImageUrl: (fd.get("vcolorImageUrl") as string) || null,
+      imageId: (fd.get("vimageId") as string) || null,
       size: fd.get("vsize") as string,
       stock: stockStr ? parseInt(stockStr, 10) : null,
       priceCents: parseSalePrice(fd.get("vprice") as string | null),
@@ -286,15 +288,20 @@ export function ProductForm({ product }: ProductFormProps) {
             <p className="text-xs text-muted-foreground mt-1">Deixe vazio para promoção sem prazo.</p>
           </div>
 
-          <div className="sm:col-span-2">
-            <ImageUpload
-              name="imageUrl"
-              defaultValue={product?.imageUrl}
-              label="Imagem do Produto (opcional)"
-              folder="misto/loja"
-              aspectRatio="1:1"
-            />
-          </div>
+          {!isEditing && (
+            <div className="sm:col-span-2">
+              <ImageUpload
+                name="imageUrl"
+                defaultValue={product?.imageUrl}
+                label="Imagem principal (opcional)"
+                folder="misto/loja"
+                aspectRatio="1:1"
+              />
+              <p className="text-xs text-muted-foreground mt-1">
+                Depois de criar o produto, você adiciona as outras imagens na galeria.
+              </p>
+            </div>
+          )}
 
           <div>
             <label htmlFor="stock" className={labelClass}>
@@ -443,6 +450,16 @@ export function ProductForm({ product }: ProductFormProps) {
         </div>
       </form>
 
+      {/* Galeria — só no modo edição */}
+      {isEditing && (
+        <ProductGallery
+          productId={product.id}
+          images={product.images ?? []}
+          principalUrl={product.imageUrl}
+          variants={product.variants ?? []}
+        />
+      )}
+
       {/* Variantes — só no modo edição */}
       {isEditing && (
         <div className="flex flex-col gap-4">
@@ -469,6 +486,13 @@ export function ProductForm({ product }: ProductFormProps) {
                   <div key={variant.id} className="px-4 py-3 flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 flex-wrap">
+                        <VariantImagePicker
+                          variantId={variant.id}
+                          color={variant.color}
+                          imageId={variant.imageId}
+                          imageUrl={variant.colorImageUrl}
+                          images={product.images ?? []}
+                        />
                         <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-secondary text-foreground">
                           {variant.size}
                         </span>
@@ -516,6 +540,7 @@ export function ProductForm({ product }: ProductFormProps) {
               <table className="hidden sm:table w-full text-sm">
                 <thead>
                   <tr className="border-b border-border">
+                    <th className="text-left text-muted-foreground text-xs uppercase tracking-wider px-4 py-3">Imagem</th>
                     <th className="text-left text-muted-foreground text-xs uppercase tracking-wider px-4 py-3">Cor</th>
                     <th className="text-left text-muted-foreground text-xs uppercase tracking-wider px-4 py-3">Tamanho</th>
                     <th className="text-left text-muted-foreground text-xs uppercase tracking-wider px-4 py-3">Estoque</th>
@@ -527,6 +552,15 @@ export function ProductForm({ product }: ProductFormProps) {
                 <tbody>
                   {product.variants.map((variant) => (
                     <tr key={variant.id} className="border-b border-border/50 hover:bg-secondary/30 transition-colors">
+                      <td className="px-4 py-2">
+                        <VariantImagePicker
+                          variantId={variant.id}
+                          color={variant.color}
+                          imageId={variant.imageId}
+                          imageUrl={variant.colorImageUrl}
+                          images={product.images ?? []}
+                        />
+                      </td>
                       <td className="px-4 py-3 text-foreground">{variant.color ?? "—"}</td>
                       <td className="px-4 py-3">
                         <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-secondary text-foreground">
@@ -621,12 +655,26 @@ export function ProductForm({ product }: ProductFormProps) {
                   </select>
                 </div>
                 <div>
-                  <ImageUpload
-                    name="vcolorImageUrl"
-                    label="Imagem da Cor (opcional)"
-                    folder="misto/loja/variantes"
-                    aspectRatio="1:1"
-                  />
+                  <label htmlFor="vimageId" className={labelClass}>
+                    Imagem (da galeria do produto)
+                  </label>
+                  <select
+                    id="vimageId"
+                    name="vimageId"
+                    defaultValue=""
+                    className={`form-select ${inputClass.replace("px-3", "pl-3 pr-9")}`}
+                  >
+                    <option value="">Sem imagem (usa a principal)</option>
+                    {(product.images ?? []).map((img, i) => (
+                      <option key={img.id} value={img.id}>
+                        Imagem {i + 1}
+                        {img.url === product.imageUrl ? " (principal)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    Dá para trocar depois clicando na miniatura da variante.
+                  </p>
                 </div>
                 <div>
                   <label htmlFor="vstock" className={labelClass}>

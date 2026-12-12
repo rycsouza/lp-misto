@@ -123,7 +123,7 @@ export function BulkProductsGrid({ rows }: Props) {
 
             <Link href={`/admin/loja/${product.id}`} className="p-4 flex flex-col gap-3 flex-1" onClick={(e) => draggingId ? e.preventDefault() : undefined}>
               <ProductImageCarousel
-                images={productListImages(product.imageUrl, product.colorVariants)}
+                images={productListImages(product.imageUrl, [...(product.galleryUrls ?? []), ...product.colorVariants.map((v) => v.colorImageUrl)])}
                 alt={product.name}
               />
               <div className="flex flex-col gap-1.5">

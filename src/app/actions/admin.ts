@@ -18,6 +18,7 @@ import {
   promotions,
   affiliateReferrals,
   products,
+  productImages,
   productVariants,
   tickets,
   raffles,
@@ -797,7 +798,15 @@ export async function getAdminOrderDetail(
       ? db.select({ id: products.id, imageUrl: products.imageUrl }).from(products).where(inArray(products.id, productIds))
       : Promise.resolve([]),
     variantIds.length > 0
-      ? db.select({ id: productVariants.id, colorImageUrl: productVariants.colorImageUrl }).from(productVariants).where(inArray(productVariants.id, variantIds))
+      ? db
+          .select({
+            id: productVariants.id,
+            // Imagem da galeria vinculada; senão a URL antiga da cor (legado).
+            colorImageUrl: sql<string | null>`coalesce(${productImages.url}, ${productVariants.colorImageUrl})`,
+          })
+          .from(productVariants)
+          .leftJoin(productImages, eq(productImages.id, productVariants.imageId))
+          .where(inArray(productVariants.id, variantIds))
       : Promise.resolve([]),
     gameIds.length > 0
       ? db.select({ id: games.id, opponent: games.opponent, date: games.date, competition: games.competition, venue: games.venue }).from(games).where(inArray(games.id, gameIds))

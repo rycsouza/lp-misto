@@ -44,6 +44,8 @@ interface ShopProductCardProps {
   hasMultiplePrices?: boolean;
   variantCount: number;
   colorVariants: ColorVariant[];
+  /** Galeria do produto (URLs em ordem). */
+  images?: string[];
   comingSoon?: boolean;
   lowStock?: boolean;
 }
@@ -126,6 +128,7 @@ export function ShopProductCard({
   hasMultiplePrices = false,
   variantCount,
   colorVariants,
+  images = [],
   comingSoon = false,
   lowStock = false,
 }: ShopProductCardProps) {
@@ -139,8 +142,8 @@ export function ShopProductCard({
   const router = useRouter();
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Capa = imagem principal; depois as imagens por cor (regra única com o painel).
-  const carouselImages = productListImages(imageUrl, colorVariants);
+  // Capa = imagem principal; depois a galeria e as imagens por cor (regra única com o painel).
+  const carouselImages = productListImages(imageUrl, [...images, ...colorVariants.map((v) => v.colorImageUrl)]);
 
   const hasCarousel = carouselImages.length > 1;
 

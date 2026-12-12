@@ -43,9 +43,11 @@ interface AddToCartButtonProps {
   product: ProductInfo;
   variants: Variant[];
   colors: ColorOption[];
+  /** Galeria do produto (principal primeiro). */
+  images?: string[];
 }
 
-export function AddToCartButton({ product, variants, colors }: AddToCartButtonProps) {
+export function AddToCartButton({ product, variants, colors, images = [] }: AddToCartButtonProps) {
   const [selectedColor, setSelectedColor] = useState<string | null>(
     colors.length > 0 ? colors[0].color : null
   );
@@ -55,9 +57,11 @@ export function AddToCartButton({ product, variants, colors }: AddToCartButtonPr
   const memberPricing = useMemberPricing();
   const router = useRouter();
 
-  // Image reactive to selected color
+  // Galeria: a imagem mostrada segue a variante (tamanho) ou a cor escolhida; o cliente
+  // também pode navegar pelas miniaturas. Sem vínculo, fica a principal.
   const currentColorData = colors.find((c) => c.color === selectedColor);
-  const currentImage = currentColorData?.colorImageUrl ?? product.imageUrl;
+  const [pickedImage, setPickedImage] = useState<string | null>(null);
+  const gallery = images.length > 0 ? images : product.imageUrl ? [product.imageUrl] : [];
 
   // Sizes filtered by selected color
   const sizesForColor = variants
@@ -75,6 +79,10 @@ export function AddToCartButton({ product, variants, colors }: AddToCartButtonPr
       )
     : null;
 
+  // Imagem da seleção atual (variante > cor > principal); a miniatura clicada vence até a próxima escolha.
+  const selectionImage = selectedVariant?.colorImageUrl ?? currentColorData?.colorImageUrl ?? product.imageUrl;
+  const currentImage = pickedImage ?? selectionImage ?? gallery[0] ?? null;
+
   const outOfStock =
     selectedVariant !== null && selectedVariant?.stock !== null && selectedVariant!.stock <= 0;
   const needsSize = sizesForColor.length > 0 && !selectedSize;
@@ -90,7 +98,11 @@ export function AddToCartButton({ product, variants, colors }: AddToCartButtonPr
     return (
       <button
         key={v.size}
-        onClick={() => !soldOut && setSelectedSize(v.size)}
+        onClick={() => {
+          if (soldOut) return;
+          setSelectedSize(v.size);
+          setPickedImage(null);
+        }}
         disabled={soldOut}
         className={`px-4 py-2 rounded-lg border text-sm font-semibold transition-colors ${
           v.size === selectedSize
@@ -121,7 +133,7 @@ export function AddToCartButton({ product, variants, colors }: AddToCartButtonPr
       productId: product.id,
       slug: product.slug,
       name: product.name,
-      imageUrl: currentImage,
+      imageUrl: selectionImage ?? currentImage,
       priceCents: effectivePriceCents,
       variantId: selectedVariant.id,
       color: selectedColor,
@@ -159,6 +171,24 @@ export function AddToCartButton({ product, variants, colors }: AddToCartButtonPr
             </div>
           )}
         </div>
+        {gallery.length > 1 && (
+          <div className="mt-3 flex gap-2 overflow-x-auto pb-1" aria-label="Imagens do produto">
+            {gallery.map((url, i) => (
+              <button
+                key={url}
+                type="button"
+                onClick={() => setPickedImage(url)}
+                aria-label={`Ver imagem ${i + 1} de ${gallery.length}`}
+                aria-pressed={url === currentImage}
+                className={`relative w-16 h-16 shrink-0 rounded-lg overflow-hidden border-2 bg-secondary transition-all ${
+                  url === currentImage ? "border-primary ring-2 ring-primary/30" : "border-border hover:border-primary/60"
+                }`}
+              >
+                <Image src={url} alt="" fill sizes="64px" className="object-cover" />
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Seletores + botões */}
@@ -200,6 +230,7 @@ export function AddToCartButton({ product, variants, colors }: AddToCartButtonPr
                   onClick={() => {
                     setSelectedColor(c.color);
                     setSelectedSize(null);
+                    setPickedImage(null);
                   }}
                   title={c.color}
                   className={`relative w-11 h-11 rounded-lg overflow-hidden border-2 transition-all ${
